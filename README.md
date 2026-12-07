@@ -82,7 +82,7 @@ Without it, each pixel has a border in the theme's background color.
 
 ### 3. Build each window in one call
 
-A Rex window holds at most 64 panes, so the script cuts the image into tiles of
+A Rex window can have at most 64 panes, so the script cuts the image into tiles of
 at most 8×8 pixels. It splits the rows and columns into the fewest near-equal
 runs of 8 or fewer, so a 20-column image becomes tiles of 7, 7, and 6 columns.
 A 16×16 image becomes four tiles named `photo 1,1` to `photo 2,2`.
