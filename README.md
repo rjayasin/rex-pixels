@@ -83,9 +83,13 @@ Without it, each pixel has a border in the theme's background color.
 ### 3. Cut the image into tiles
 
 A Rex window (a tab) can have at most 64 panes, so the script cuts the image
-into tiles of at most 8×8 pixels. It splits the rows and columns into the fewest
-near-equal runs of 8 or fewer, so a 20-column image becomes tiles of 7, 7, and 6
-columns. A 16×16 image becomes four tiles named `photo 1,1` to `photo 2,2`.
+into tiles, one per window. It splits the columns into a number of near-equal
+runs and the rows likewise, so 20 columns in 3 runs become tiles of 7, 6, and 7
+columns. Each tile must have at most 64 panes, and its window must be at least
+Rex's minimum window size (see step 5), which rules out tiles that are too
+narrow or too short. Of the splits that work, the script uses the one with the
+fewest windows. A 16×16 image usually becomes four 8×8 tiles named `photo 1,1`
+to `photo 2,2`. With `--tabs`, the tiles are 8×8 or smaller.
 
 Each tile's panes are described by one `layout` tree, the format the Rex
 server's `session.new_window` method takes. Each node in the tree is either a
@@ -122,9 +126,11 @@ risk changing your main window.
 Right after each window opens, the script uses the macOS Accessibility API to
 move it. It runs JavaScript for Automation (`osascript -l JavaScript`) against
 the System Events app. It finds the window whose title ends in the tile name,
-sets its `size` and `position`, and raises your original window in front of it
-with the `AXRaise` action. A new macOS window always opens in front, so each one
-covers your terminal for about 0.3 seconds before it moves behind.
+sets its `size` and `position`, and raises your original window with the
+`AXRaise` action so keystrokes, such as Ctrl+C, still go to the script. When the
+picture fits beside your terminal (see the next step), the windows don't cover
+it. When it doesn't, each new window covers your terminal for about 0.3 seconds
+before it moves behind, because a new macOS window always opens in front.
 
 The script finds windows by title. Rex's `AXIdentifier` values (such as
 `session-AppWindow-2`) can't be used, because Rex reassigns them when windows
@@ -139,10 +145,32 @@ origin to the top-left origin that System Events uses.
 
 It picks the display that contains most of the front Rex window, which is the
 window you ran the script from. If that window isn't on any display, it picks
-the display where the grid has the largest pixels. It sets the pixel size to
-the smaller of `width / cols` and `height / rows`, and centers the grid on that
-display. The windows are placed before they're filled, so Rex lays out each
-tile's panes once, at their final size.
+the display where the grid has the largest pixels.
+
+Rex won't make a window smaller than 480×481 px with the toolbar hidden, or
+480×526 px with it showing. A tile window set smaller is widened or lengthened
+by Rex and overlaps its neighbors, so the script only uses tile splits where
+every window is at least that big.
+
+For an area, the largest pixel size that fits is the smaller of
+`width / cols` and `height / rows`. The script first looks for free space on
+the display: the strips to the left of, to the right of, above, and below your
+window. A strip is usable if some tile split gives windows of at least the
+minimum size at that strip's pixel size. The script picks the usable strip
+with the largest pixels and puts the picture there, so you can see your
+terminal and watch the tiles fill.
+
+If no strip is usable, it uses the whole display and keeps the windows behind
+your terminal until the end. If no split fits even the whole display, it uses
+the split that needs the smallest pixels and makes the pixels that big. The
+picture then runs off the right or bottom edge of the display, and the script
+says by how much and suggests a `--cols` value that fits.
+
+The script centers the grid in the chosen area, or starts it at the area's top
+left when it's bigger than the area. It computes each window's edges from the
+grid, rounding each edge once, so neighboring windows meet exactly. The windows
+are placed before they're filled, so Rex lays out each tile's panes once, at
+their final size.
 
 Before it starts, the script records the title, position, and size of every
 Rex window. Rex sometimes moves other windows when new ones open, so the script
@@ -168,7 +196,7 @@ brings Rex to the front and raises the tile windows.
 
 ### 7. Hide the toolbar and pane gaps
 
-The script changes two Rex settings before it fills the tiles. They apply to
+The script changes two Rex settings before it opens the tile windows. They apply to
 all of Rex, not just the picture.
 
 | Setting | Preference key | Client action | Value while a picture is up |
@@ -244,5 +272,8 @@ them with `rex window close`.
   open. A picture of much more than about 450 pixels fails with "no pty is
   free".
 - **Seams:** window edges and shadows show where tiles meet.
+- **Small pixels:** each tile window must be at least 480×481 px and hold at
+  most 64 panes, so pixels can't be smaller than about 60 px. A grid that would
+  need smaller pixels to fit runs off the edge of the display.
 - **Sessions:** while a picture is up, each tile appears as a session in Rex's
   session list.

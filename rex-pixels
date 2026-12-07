@@ -69,9 +69,8 @@ def resample(path, cols, rows):
         return read_bmp(out)
 
 
-def chunks(n, size):
-    """Split range(n) into the fewest near-equal runs of at most size."""
-    k = math.ceil(n / size)
+def parts(n, k):
+    """Split range(n) into k near-equal runs."""
     bounds = [round(i * n / k) for i in range(k + 1)]
     return [range(bounds[i], bounds[i + 1]) for i in range(k)]
 
@@ -269,13 +268,56 @@ def overlap(a, b):
     return max(w, 0) * max(h, 0)
 
 
-def tile_frames(tiles, cols, rows, screen):
+MIN_WINDOW = {"hidden": (480, 481), "shown": (480, 526)}
+
+
+def pixel_size(area, cols, rows):
+    return min(area[2] / cols, area[3] / rows)
+
+
+def plan(cols, rows, area, min_size):
+    """Split the grid into tile windows of at most 64 panes, each at least min_size.
+
+    Returns (fits, across, down, pixel size). When some split fits the area at its
+    largest pixel size, it is the one with the fewest windows. Otherwise it is the
+    split that needs the smallest pixels, which are then larger than the area allows.
+    """
+    s_fit = pixel_size(area, cols, rows)
+    best = None
+    for across in range(1, cols + 1):
+        for down in range(1, rows + 1):
+            if math.ceil(cols / across) * math.ceil(rows / down) > TILE * TILE:
+                continue
+            need = max(min_size[0] / (cols // across), min_size[1] / (rows // down))
+            key = (0, across * down) if need <= s_fit else (1, need)
+            if best is None or key < best[0]:
+                best = (key, across, down, max(need, s_fit))
+    key, across, down, size = best
+    return key[0] == 0, across, down, size
+
+
+def free_areas(screen, win):
+    """The strips of the screen left, right, above, and below the window."""
     sx, sy, sw, sh = screen
-    s = min(sw / cols, sh / rows)
-    ox, oy = sx + (sw - s * cols) / 2, sy + (sh - s * rows) / 2
-    return s, {label: [round(ox + cs.start * s), round(oy + rs.start * s),
-                       round(len(cs) * s), round(len(rs) * s)]
-               for label, rs, cs in tiles}
+    x0, y0 = max(win[0], sx), max(win[1], sy)
+    x1, y1 = min(win[0] + win[2], sx + sw), min(win[1] + win[3], sy + sh)
+    if x0 >= x1 or y0 >= y1:
+        return [screen]
+    strips = [(sx, sy, x0 - sx, sh), (x1, sy, sx + sw - x1, sh),
+              (sx, sy, sw, y0 - sy), (sx, y1, sw, sy + sh - y1)]
+    return [a for a in strips if a[2] > 0 and a[3] > 0]
+
+
+def tile_frames(tiles, cols, rows, area, s):
+    """Center the grid in the area, or start it at the area's top left if it's too big."""
+    sx, sy, sw, sh = area
+    ox = sx + max(0, (sw - s * cols) / 2)
+    oy = sy + max(0, (sh - s * rows) / 2)
+    frames = {}
+    for label, rs, cs in tiles:
+        x0, y0 = round(ox + cs.start * s), round(oy + rs.start * s)
+        frames[label] = [x0, y0, round(ox + cs.stop * s) - x0, round(oy + rs.stop * s) - y0]
+    return frames
 
 
 STATE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "rex-pixels-state.json")
@@ -373,6 +415,18 @@ def first_line(e):
     return str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
 
 
+def too_big(cols, rows, screen, size, min_size):
+    over_w, over_h = cols * size - screen[2], rows * size - screen[3]
+    over = " and ".join(f"{v:.0f} px {d}" for v, d in ((over_w, "wider"), (over_h, "taller")) if v > 0.5)
+    msg = (f"  Rex windows can't be smaller than {min_size[0]}×{min_size[1]} px, so the picture "
+           f"is {over} than the display and runs off its edge.")
+    for c in range(cols - 1, 0, -1):
+        r = max(1, round(c * rows / cols))
+        if plan(c, r, screen, min_size)[0]:
+            return msg + f" Use --cols {c} or fewer to fit."
+    return msg
+
+
 def interrupt(*_):
     raise KeyboardInterrupt
 
@@ -405,37 +459,53 @@ def main():
     rows = a.rows or max(1, round(cols * h / w))
     step(f"Reading {a.image} ({w}×{h}) and resizing it to {cols}×{rows} pixels")
     pixels = resample(a.image, cols, rows)
-    row_tiles, col_tiles = chunks(rows, TILE), chunks(cols, TILE)
     name = os.path.splitext(os.path.basename(a.image))[0]
-    single = len(row_tiles) * len(col_tiles) == 1
-    tiles = [(name if single else f"{name} {ti + 1},{tj + 1}", rs, cs)
-             for ti, rs in enumerate(row_tiles) for tj, cs in enumerate(col_tiles)]
-    step(f"Splitting it into {len(tiles)} tile(s), {len(row_tiles)} down and {len(col_tiles)} across")
 
     separate, original, targets = not a.tabs, [], {}
+    across, down = math.ceil(cols / TILE), math.ceil(rows / TILE)
     if separate:
         try:
             original = frames()
             screens = json.loads(osa(SCREENS))
-            front = original[0]["frame"] if original else None
-            screen = max(screens, key=lambda f: (overlap(f, front) if front else 0,
-                                                 min(f[2] / cols, f[3] / rows)))
-            size, targets = tile_frames(tiles, cols, rows, screen)
-            step(f"Using the {screen[2]:.0f}×{screen[3]:.0f} display this window is on, "
-                 f"at {size:.0f} px per pixel")
         except RuntimeError as e:
             warn(f"can't control Rex's windows, so the tiles will be tabs: {e}")
             separate = False
+    if separate:
+        front = original[0]["frame"] if original else None
+        screen = max(screens, key=lambda f: (overlap(f, front) if front else 0, pixel_size(f, cols, rows)))
+        toolbar = "hidden" if not a.keep_settings or read_setting("toolbar") == "hidden" else "shown"
+        min_size = MIN_WINDOW[toolbar]
+        free = [(f, plan(cols, rows, f, min_size)) for f in (free_areas(screen, front) if front else [])]
+        free = [(f, pl) for f, pl in free if pl[0]]
+        if free:
+            area, (_, across, down, size) = max(free, key=lambda x: x[1][3])
+            where = "beside"
+            step(f"Using the free {area[2]:.0f}×{area[3]:.0f} area beside this window")
+        else:
+            area, where = screen, "behind"
+            fits, across, down, size = plan(cols, rows, screen, min_size)
+            step(f"No free area beside this window fits the picture, "
+                 f"so using the whole {screen[2]:.0f}×{screen[3]:.0f} display")
+            if not fits:
+                warn(too_big(cols, rows, screen, size, min_size))
+        step(f"Each pixel will be {size:.0f} px")
+
+    row_tiles, col_tiles = parts(rows, down), parts(cols, across)
+    single = across * down == 1
+    tiles = [(name if single else f"{name} {ti + 1},{tj + 1}", rs, cs)
+             for ti, rs in enumerate(row_tiles) for tj, cs in enumerate(col_tiles)]
+    step(f"Splitting it into {len(tiles)} tile(s), {down} down and {across} across")
+    if separate:
+        targets = tile_frames(tiles, cols, rows, area, size)
 
     signal.signal(signal.SIGTERM, interrupt)
     signal.signal(signal.SIGHUP, interrupt)
     pic = Picture()
     try:
-        if separate:
-            open_windows(tiles, original, targets, pic)
         if not a.keep_settings:
             hide_chrome()
         if separate:
+            open_windows(tiles, original, targets, where, pic)
             fill_windows(tiles, pixels, pic)
             panes = sum(len(rs) * len(cs) for _, rs, cs in tiles)
             step(f"Waiting for Rex to draw the {panes} panes, then bringing the picture to the front")
@@ -469,8 +539,8 @@ def stop_signals():
         signal.signal(sig, signal.SIG_IGN)
 
 
-def open_windows(tiles, original, targets, pic):
-    step(f"Opening {len(tiles)} window(s) behind this one")
+def open_windows(tiles, original, targets, where, pic):
+    step(f"Opening {len(tiles)} window(s) {where} this one")
     for i, (label, _, _) in enumerate(tiles, 1):
         session = json.loads(client_do("-e", OPEN_WINDOW, f"label={label}"))
         pic.sessions.append(session)
