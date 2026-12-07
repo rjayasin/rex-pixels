@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""Render an image in Rex, one pane per pixel, tiled across windows."""
+import argparse
+import json
+import math
+import os
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+TILE = 8
+FLAVOR = "com.superlogical.terminal.shell"
+PANE_CMD = (
+    'printf "\\033[?1049h\\033]2;%s\\007\\033]11;#%s\\007\\033[?25l\\033[2J" "$PIXEL_TITLE" "$PIXEL_COLOR"; '
+    "stty -echo -icanon 2>/dev/null; exec sleep 2147483647"
+)
+
+
+def image_size(path):
+    out = subprocess.run(
+        ["sips", "-g", "pixelWidth", "-g", "pixelHeight", path],
+        capture_output=True, text=True,
+    ).stdout
+    vals = {k.strip(): int(v) for k, v in
+            (line.split(":") for line in out.splitlines()[1:] if ":" in line)}
+    if "pixelWidth" not in vals:
+        sys.exit(f"can't read image: {path}")
+    return vals["pixelWidth"], vals["pixelHeight"]
+
+
+def read_bmp(path):
+    data = open(path, "rb").read()
+    offset = struct.unpack_from("<I", data, 10)[0]
+    w, h = struct.unpack_from("<ii", data, 18)
+    bpp = struct.unpack_from("<H", data, 28)[0]
+    if bpp not in (24, 32):
+        sys.exit(f"unsupported BMP depth {bpp}")
+    step = bpp // 8
+    stride = (w * step + 3) & ~3
+    rows = []
+    for y in range(abs(h)):
+        start = offset + y * stride
+        rows.append([
+            "%02x%02x%02x" % (data[i + 2], data[i + 1], data[i])
+            for i in range(start, start + w * step, step)
+        ])
+    return rows[::-1] if h > 0 else rows
+
+
+def resample(path, cols, rows):
+    with tempfile.TemporaryDirectory() as d:
+        out = os.path.join(d, "small.bmp")
+        subprocess.run(
+            ["sips", "-s", "format", "bmp", "-z", str(rows), str(cols), path, "--out", out],
+            capture_output=True, check=True,
+        )
+        return read_bmp(out)
+
+
+def chunks(n, size):
+    """Split range(n) into the fewest near-equal runs of at most size."""
+    k = math.ceil(n / size)
+    bounds = [round(i * n / k) for i in range(k + 1)]
+    return [range(bounds[i], bounds[i + 1]) for i in range(k)]
+
+
+def pixel(color, title):
+    return {"block": {"flavor": FLAVOR, "options": {
+        "shell": "none",
+        "command": ["/bin/sh", "-c", PANE_CMD],
+        "env": {"PIXEL_COLOR": color, "PIXEL_TITLE": title},
+    }}}
+
+
+def tree(items, direction, leaf):
+    if len(items) == 1:
+        return leaf(items[0])
+    mid = len(items) // 2
+    return {"split": {
+        "direction": direction,
+        "ratio": mid / len(items),
+        "before": tree(items[:mid], direction, leaf),
+        "after": tree(items[mid:], direction, leaf),
+    }}
+
+
+def tile_layout(pixels, rows, cols, title):
+    return tree(list(cols), "horizontal",
+                lambda c: tree(list(rows), "vertical", lambda r: pixel(pixels[r][c], title)))
+
+
+def rex(*args, stdin=None):
+    res = subprocess.run(["rex", *args], input=stdin, capture_output=True, text=True)
+    if res.returncode:
+        raise RuntimeError(res.stderr.strip())
+    return res.stdout
+
+
+def osa(script, *args, lang="AppleScript"):
+    res = subprocess.run(["osascript", "-l", lang, "-e", script, *args],
+                         capture_output=True, text=True)
+    if res.returncode:
+        raise RuntimeError(res.stderr.strip())
+    return res.stdout.strip()
+
+
+FRONT_TITLE = '''
+tell application "System Events" to tell process "Rex"
+  set frontmost to true
+  return name of window 1
+end tell
+'''
+
+
+SELECT_TAB = '''
+function run(argv) {
+  const p = Application("System Events").processes.byName("Rex");
+  const reveal = p.menuBars[0].menuBarItems.byName("View").menus[0].menuItems.byName("Reveal Toolbar");
+  p.frontmost = true;
+  const n = p.windows.length;
+  for (let i = 0; i < n; i++) {
+    p.windows[n - 1].actions.byName("AXRaise").perform();
+    delay(0.2);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const w = p.windows[0];
+      for (const g of w.groups()) {
+        let tabs = [];
+        try { if (g.description() === "Tabs") tabs = g.radioButtons(); } catch (e) {}
+        for (const t of tabs) {
+          if (t.description() === argv[0]) {
+            const before = w.name();
+            t.actions.byName("AXPress").perform();
+            return before;
+          }
+        }
+      }
+      reveal.click();
+      delay(0.3);
+    }
+  }
+  return "";
+}
+'''
+
+WINDOW_IDS = '''
+const p = Application("System Events").processes.byName("Rex");
+JSON.stringify(p.windows().map(w => {
+  let id = null;
+  try { id = w.attributes.byName("AXIdentifier").value(); } catch (e) {}
+  return {id: id, title: w.name()};
+}).filter(w => w.id));
+'''
+
+PLACE = '''
+function run(argv) {
+  const p = Application("System Events").processes.byName("Rex");
+  const [id, x, y, w, h] = [argv[0], ...argv.slice(1).map(Number)];
+  const idOf = i => { try { return p.windows[i].attributes.byName("AXIdentifier").value() || ""; } catch (e) { return ""; } };
+  const n = p.windows.length;
+  const matches = [];
+  for (let i = 0; i < n; i++) if (idOf(i) === id) matches.push(i);
+  if (matches.length !== 1) return "missing";
+  const i = matches[0], win = p.windows[i];
+  win.size = [w, h];
+  win.position = [x, y];
+  win.size = [w, h];
+  return idOf(i) === id ? "ok" : "moved";
+}
+'''
+
+FRAMES = '''
+const p = Application("System Events").processes.byName("Rex");
+JSON.stringify(p.windows().map(w => {
+  let id = "";
+  try { id = w.attributes.byName("AXIdentifier").value() || ""; } catch (e) {}
+  return {id: id, frame: [...w.position(), ...w.size()]};
+}));
+'''
+
+RAISE = '''
+function run(argv) {
+  const p = Application("System Events").processes.byName("Rex");
+  p.frontmost = true;
+  for (const win of p.windows()) {
+    let id = null;
+    try { id = win.attributes.byName("AXIdentifier").value(); } catch (e) {}
+    if (argv.includes(id)) win.actions.byName("AXRaise").perform();
+  }
+}
+'''
+
+SCREENS = '''
+ObjC.import("AppKit");
+const screens = $.NSScreen.screens;
+const top = screens.objectAtIndex(0).frame.size.height;
+const out = [];
+for (let i = 0; i < screens.count; i++) {
+  const v = screens.objectAtIndex(i).visibleFrame;
+  out.push([v.origin.x, top - v.origin.y - v.size.height, v.size.width, v.size.height]);
+}
+JSON.stringify(out);
+'''
+
+
+def titled(title, label):
+    return title == label or title.startswith(label + " - ")
+
+
+def front_is(label, timeout=2.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if titled(osa(FRONT_TITLE), label):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def window_ids():
+    return json.loads(osa(WINDOW_IDS, lang="JavaScript"))
+
+
+def new_window(before, label, timeout=3.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for w in window_ids():
+            if w["id"] not in before and titled(w["title"], label):
+                return w["id"]
+        time.sleep(0.1)
+    return None
+
+
+def place(wid, frame):
+    for _ in range(3):
+        if osa(PLACE, wid, *[str(round(v)) for v in frame], lang="JavaScript") == "ok":
+            return True
+        time.sleep(0.3)
+    return False
+
+
+def frames():
+    return json.loads(osa(FRAMES, lang="JavaScript"))
+
+
+def restore_frames(before):
+    ids = [w["id"] for w in before]
+    now = {w["id"]: w["frame"] for w in frames()}
+    for w in before:
+        if ids.count(w["id"]) == 1 and w["id"] in now and now[w["id"]] != w["frame"]:
+            place(w["id"], w["frame"])
+
+
+def arrange(placed, cols, rows, screen):
+    sx, sy, sw, sh = screen
+    s = min(sw / cols, sh / rows)
+    ox, oy = sx + (sw - s * cols) / 2, sy + (sh - s * rows) / 2
+    for wid, rs, cs in placed:
+        if not place(wid, (ox + cs.start * s, oy + rs.start * s, len(cs) * s, len(rs) * s)):
+            print(f"couldn't place window {wid}", file=sys.stderr)
+    osa(RAISE, *[wid for wid, _, _ in placed], lang="JavaScript")
+
+
+STATE = os.path.expanduser("~/.cache/rex-pixels/state.json")
+SETTINGS = {
+    "toolbar": ("Workspace.toolbarBehavior", "client.setting.interface.toolbar.auto_hide_toolbar",
+                {"alwaysShow": "always_show", "onHover": "on_hover", "hidden": "hidden"}, "hidden"),
+    "pane style": ("Workspace.paneDensity", "client.setting.interface.panes.density",
+                   {"comfortable": "comfortable", "compact": "compact"}, "compact"),
+}
+
+
+def load_state():
+    try:
+        state = json.load(open(STATE))
+    except (OSError, ValueError):
+        state = {"windows": []}
+    settings = state.setdefault("settings", {})
+    if "toolbar" in state:
+        settings["toolbar"] = state.pop("toolbar")
+    return state
+
+
+def save_state(state):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    json.dump(state, open(STATE, "w"))
+
+
+def read_setting(name):
+    key, _, values, _ = SETTINGS[name]
+    res = subprocess.run(["defaults", "read", "com.superlogical.rex", key],
+                         capture_output=True, text=True)
+    if res.returncode:
+        return next(iter(values.values()))
+    return values.get(res.stdout.strip())
+
+
+def set_setting(name, value):
+    rex("do", SETTINGS[name][1], f"value={value}")
+
+
+def restore(only=None):
+    """Close the given windows (default: all), and put settings back once none are left."""
+    state = load_state()
+    closing = state["windows"] if only is None else only
+    for win in closing:
+        subprocess.run(["rex", "window", "close", win], capture_output=True)
+    state["windows"] = [w for w in state["windows"] if w not in closing]
+    restored = {}
+    if not state["windows"]:
+        restored = state["settings"]
+        for name, value in restored.items():
+            set_setting(name, value)
+        if os.path.exists(STATE):
+            os.remove(STATE)
+    else:
+        save_state(state)
+    print(f"closed {len(closing)} window(s)" +
+          "".join(f", {n} back to {v}" for n, v in restored.items()))
+
+
+def interrupt(*_):
+    raise KeyboardInterrupt
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("image", nargs="?")
+    p.add_argument("--restore", action="store_true",
+                   help="close every picture and put Rex's settings back")
+    p.add_argument("--keep-settings", action="store_true",
+                   help="don't hide Rex's toolbar or switch to compact panes")
+    p.add_argument("--cols", type=int, help="default 16, or from --rows and the aspect ratio")
+    p.add_argument("--rows", type=int, help="default: keeps the image's aspect ratio")
+    p.add_argument("--tabs", action="store_true", help="keep tiles as tabs in one app window")
+    p.add_argument("--detach", action="store_true",
+                   help="exit once drawn and leave the picture up (clear it later with --restore)")
+    p.add_argument("-s", "--session", default=os.environ.get("REX_BLOCK"),
+                   help="session (or block) to open in; default: this pane's")
+    a = p.parse_args()
+    if a.restore:
+        return restore()
+    if not a.image:
+        p.error("an image is required")
+    if not a.session:
+        sys.exit("not in a Rex pane; pass --session")
+
+    w, h = image_size(a.image)
+    cols = a.cols or (round(a.rows * w / h) if a.rows else 16)
+    rows = a.rows or max(1, round(cols * h / w))
+    pixels = resample(a.image, cols, rows)
+    row_tiles, col_tiles = chunks(rows, TILE), chunks(cols, TILE)
+    name = os.path.splitext(os.path.basename(a.image))[0]
+    single = len(row_tiles) * len(col_tiles) == 1
+    separate = not single and not a.tabs
+
+    screen, original = None, []
+    if separate:
+        try:
+            original = frames()
+            screens = json.loads(osa(SCREENS, lang="JavaScript"))
+            screen = max(screens, key=lambda f: min(f[2] / cols, f[3] / rows))
+        except RuntimeError as e:
+            print(f"can't control Rex's windows, so tiles stay as tabs: {e}", file=sys.stderr)
+            separate = False
+
+    signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(signal.SIGHUP, interrupt)
+    windows = []
+    try:
+        draw(a, name, pixels, cols, rows, row_tiles, col_tiles, single, separate, screen, original, windows)
+        print(f"{cols}x{rows} pixels in {len(windows)} window(s): {len(row_tiles)} down, {len(col_tiles)} across")
+        if a.detach:
+            return
+        print("Press Ctrl+C to close it and restore Rex's settings.")
+        while True:
+            signal.pause()
+    except KeyboardInterrupt:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        print()
+        restore(windows)
+        sys.exit(130)
+    except RuntimeError as e:
+        restore(windows)
+        sys.exit(f"failed: {e}")
+
+
+def draw(a, name, pixels, cols, rows, row_tiles, col_tiles, single, separate, screen, original, windows):
+    saved = load_state()["settings"]
+    if separate and "toolbar" in saved:
+        set_setting("toolbar", saved["toolbar"])
+        time.sleep(0.5)
+
+    placed, main_tab = [], None
+    for ti, rs in enumerate(row_tiles):
+        for tj, cs in enumerate(col_tiles):
+            label = name if single else f"{name} {ti + 1},{tj + 1}"
+            req = {"window_label": label, "layout": tile_layout(pixels, rs, cs, label)}
+            out = rex("api", "call", "-s", a.session, "session.new_window", "-",
+                      stdin=json.dumps(req))
+            win = json.loads(out)["window_id"]
+            windows.append(win)
+            state = load_state()
+            state["windows"].append(win)
+            save_state(state)
+            if not separate:
+                continue
+            time.sleep(0.5)
+            before = {w["id"] for w in window_ids()}
+            shown = osa(SELECT_TAB, label, lang="JavaScript")
+            if not shown or not front_is(label):
+                print(f"left {label} as a tab: couldn't select its tab", file=sys.stderr)
+                continue
+            if main_tab is None:
+                main_tab = shown.rsplit(" - ", 1)[0]
+            try:
+                rex("do", "client.tab.move_to_new_window")
+            except RuntimeError as e:
+                print(f"left {label} as a tab: {e}", file=sys.stderr)
+                continue
+            wid = new_window(before, label)
+            if wid:
+                placed.append((wid, rs, cs))
+            else:
+                print(f"moved {label} but couldn't find its window to place it", file=sys.stderr)
+
+    if separate:
+        if main_tab:
+            osa(SELECT_TAB, main_tab, lang="JavaScript")
+        time.sleep(1)
+        arrange(placed, cols, rows, screen)
+
+    state = load_state()
+    if not a.keep_settings:
+        for name, spec in SETTINGS.items():
+            current = read_setting(name)
+            if current and name not in state["settings"]:
+                state["settings"][name] = current
+        save_state(state)
+        for name, spec in SETTINGS.items():
+            if name in state["settings"]:
+                set_setting(name, spec[3])
+    else:
+        save_state(state)
+
+    if separate:
+        time.sleep(1)
+        restore_frames(original)
+
+
+if __name__ == "__main__":
+    main()
