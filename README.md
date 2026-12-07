@@ -153,18 +153,27 @@ by Rex and overlaps its neighbors, so the script only uses tile splits where
 every window is at least that big.
 
 For an area, the largest pixel size that fits is the smaller of
-`width / cols` and `height / rows`. The script first looks for free space on
-the display: the strips to the left of, to the right of, above, and below your
-window. A strip is usable if some tile split gives windows of at least the
-minimum size at that strip's pixel size. The script picks the usable strip
-with the largest pixels and puts the picture there, so you can see your
-terminal and watch the tiles fill.
+`width / cols` and `height / rows`. If some tile split gives windows of at
+least the minimum size at that pixel size, the picture fits the area. If not,
+the script uses the split that needs the smallest pixels and makes the pixels
+that big, so the picture is bigger than the area.
 
-If no strip is usable, it uses the whole display and keeps the windows behind
-your terminal until the end. If no split fits even the whole display, it uses
-the split that needs the smallest pixels and makes the pixels that big. The
-picture then runs off the right or bottom edge of the display, and the script
-says by how much and suggests a `--cols` value that fits.
+The script considers the strips of the display to the left of, to the right
+of, above, and below your window, and the whole display. For each, it works
+out where the picture would go, and picks the one that:
+
+1. Leaves the least of the picture off the display.
+2. Then, doesn't cover your terminal.
+3. Then, has the largest pixels.
+4. Then, is the whole display, so a picture that covers your terminal anyway
+   is centered.
+
+So when the picture fits beside your terminal, it goes there and you can watch
+the tiles fill. A picture that's too tall for the display, such as a 16×24
+portrait, still goes beside your terminal if it's narrow enough, and runs off
+the bottom. When the picture runs off the display, the script says by how much
+and suggests a `--cols` value that fits. When it covers your terminal, the
+windows stay behind the terminal until the end.
 
 The script centers the grid in the chosen area, or starts it at the area's top
 left when it's bigger than the area. It computes each window's edges from the
