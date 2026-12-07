@@ -36,7 +36,7 @@ def image_size(path):
     vals = {k.strip(): int(v) for k, v in
             (line.split(":") for line in out.splitlines()[1:] if ":" in line)}
     if "pixelWidth" not in vals:
-        sys.exit(f"can't read image: {path}")
+        sys.exit(f"can't read image: {os.path.basename(path)}")
     return vals["pixelWidth"], vals["pixelHeight"]
 
 
@@ -466,7 +466,7 @@ def main():
     w, h = image_size(a.image)
     cols = a.cols or (round(a.rows * w / h) if a.rows else 16)
     rows = a.rows or max(1, round(cols * h / w))
-    step(f"Reading {a.image} ({w}×{h}) and resizing it to {cols}×{rows} pixels")
+    step(f"Reading {os.path.basename(a.image)} ({w}×{h}) and resizing it to {cols}×{rows} pixels")
     pixels = resample(a.image, cols, rows)
     name = os.path.splitext(os.path.basename(a.image))[0]
 
