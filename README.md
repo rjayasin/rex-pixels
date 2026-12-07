@@ -7,7 +7,7 @@ panes are arranged in a grid of windows on screen.
 ```sh
 ./rex-pixels photo.jpg                    # 16 columns, rows from the aspect ratio
 ./rex-pixels photo.jpg --cols 24          # more detail (more windows)
-./rex-pixels photo.jpg --cols 8           # one window, no window moves
+./rex-pixels photo.jpg --cols 8           # one window
 ./rex-pixels photo.jpg --detach           # draw, exit, and leave the picture up
 ./rex-pixels --restore                    # close every picture, restore Rex's settings
 ```
@@ -19,7 +19,7 @@ the script's pane, does the same.
 Run it from a Rex pane on macOS. It is a single Python 3 script that uses only
 the standard library and calls these command-line tools:
 
-- `rex`, the Rex CLI, to create windows and run client actions
+- `rex`, the Rex CLI, to run Lua scripts, server methods, and client actions
 - `sips`, to read and resize the image
 - `osascript`, to control Rex's windows through System Events
 - `defaults`, to read Rex's current settings
@@ -33,7 +33,7 @@ the standard library and calls these command-line tools:
 | `--keep-settings` | Don't hide the toolbar or switch to compact panes. |
 | `--detach` | Exit once the picture is drawn and leave it up. Clear it later with `--restore`. |
 | `--restore` | Close all the pictures and restore the settings the script changed. |
-| `-s SESSION` | Rex session (or a block in it) to draw in. Defaults to `$REX_BLOCK`, the pane you run it from. |
+| `-s SESSION` | With `--tabs`, the Rex session (or a block in it) to create the tabs in. Defaults to `$REX_BLOCK`, the pane you run it from. |
 
 ## How it works
 
@@ -80,123 +80,169 @@ The alternate screen is needed because Rex fills a pane's padding with the
 program's background color only while a full-screen program is running.
 Without it, each pixel has a border in the theme's background color.
 
-### 3. Build each window in one call
+### 3. Cut the image into tiles
 
-A Rex window can have at most 64 panes, so the script cuts the image into tiles of
-at most 8×8 pixels. It splits the rows and columns into the fewest near-equal
-runs of 8 or fewer, so a 20-column image becomes tiles of 7, 7, and 6 columns.
-A 16×16 image becomes four tiles named `photo 1,1` to `photo 2,2`.
+A Rex window (a tab) can have at most 64 panes, so the script cuts the image
+into tiles of at most 8×8 pixels. It splits the rows and columns into the fewest
+near-equal runs of 8 or fewer, so a 20-column image becomes tiles of 7, 7, and 6
+columns. A 16×16 image becomes four tiles named `photo 1,1` to `photo 2,2`.
 
-Each tile is created with one call to the Rex server's `session.new_window`
-method. The script pipes a JSON request to `rex api call -s SESSION
-session.new_window -`. The request has a `window_label` and a `layout` tree.
-Each node in the tree is a `split` with a `direction`, a `ratio`, and `before`
-and `after` children. The script splits the tile's columns in half
-horizontally, recursively, until each branch is one column, then splits each
-column vertically the same way. The ratio at each split is the size of the
-first half divided by the total, such as `0.5` for 8 columns or `0.333…` for 3,
-so every pane comes out the same size.
+Each tile's panes are described by one `layout` tree, the format the Rex
+server's `session.new_window` method takes. Each node in the tree is either a
+`block` (one pane) or a `split` with a `direction`, a `ratio`, and `before` and
+`after` children. The script splits the tile's columns in half horizontally,
+recursively, until each branch is one column, then splits each column
+vertically the same way. The ratio at each split is the size of the first half
+divided by the total, such as `0.5` for 8 columns or `0.333…` for 3, so every
+pane comes out the same size. One `session.new_window` call creates the whole
+tile, which is faster than 64 `rex split` calls and gives an even grid.
 
-One call per tile is faster than 64 `rex split` calls and gives an even grid.
-If any pane fails to start, Rex removes the whole window. The call returns the
-new `window_id`, which the script records for cleanup.
+### 4. Open a window for each tile
 
-### 4. Give each tile its own app window
+The script runs Rex's Lua scripting engine with `rex do -e SCRIPT` to talk to
+the server and the Rex app in one process. Lua scripts call server methods with
+`rex.call` and ask the app to perform its own actions with
+`rex.client.queue`.
 
-A Rex window is a tab, and an app window shows one tab at a time. To show every
-tile at once, the script moves each tile into its own macOS window.
+For each tile, a Lua script:
 
-Rex's `client.tab.move_to_new_window` action takes no argument. It moves the
-tab that is selected in the front app window, and the CLI has no reliable way
-to select a tab. The script selects the tab through the macOS Accessibility API
-instead, using JavaScript for Automation (`osascript -l JavaScript`) to script
-the System Events app. For each tile:
+1. Lists the sessions with `session.list`.
+2. Queues the app's `client.window.new` action. This opens a new macOS window
+   on a new session that runs your login shell.
+3. Polls `session.list` every 20 ms until the new session appears.
+4. Labels the new session with the tile name using `session.set_label`, so the
+   window's title ends in ` - photo 1,2`.
 
-1. It raises each Rex app window in turn with the `AXRaise` action and looks
-   for a group whose Accessibility description is `Tabs`. Each tab in that
-   group is a radio button whose description is the tab's name. If the toolbar
-   is hidden, it clicks **View → Reveal Toolbar** in Rex's menu bar and looks
-   again.
-2. It presses the matching tab button with `AXPress`.
-3. It checks the front window's title with AppleScript, polling for up to 2
-   seconds. The title must be the tile name or start with `TILE - `. If it
-   doesn't match, the script leaves the tile as a tab so it can't move the
-   wrong one.
-4. It runs `rex do client.tab.move_to_new_window`.
-5. It finds the new app window by comparing each window's `AXIdentifier`
-   attribute (such as `session-AppWindow-N`) with a list taken before the move.
-   It doesn't use window titles to find windows, because your main window can
-   show the same tab and have the same title.
+Each tile gets its own session because a Rex app window shows one session's
+active tab. Creating the tile in a session of its own makes it show up in that
+session's window without selecting anything. Rex's tab-selection action,
+`session.select`, acts on whichever app window has focus, so using it would
+risk changing your main window.
 
-After all tiles are moved, the script selects the tab your main window was
-showing before it started.
+Right after each window opens, the script uses the macOS Accessibility API to
+move it. It runs JavaScript for Automation (`osascript -l JavaScript`) against
+the System Events app. It finds the window whose title ends in the tile name,
+sets its `size` and `position`, and raises your original window in front of it
+with the `AXRaise` action. A new macOS window always opens in front, so each one
+covers your terminal for about 0.3 seconds before it moves behind.
 
-### 5. Lay out the windows
+The script finds windows by title. Rex's `AXIdentifier` values (such as
+`session-AppWindow-2`) can't be used, because Rex reassigns them when windows
+close.
+
+### 5. Choose where the picture goes
 
 The script gets each display's usable area from `NSScreen.visibleFrame`,
 through the JavaScript for Automation bridge to AppKit
 (`ObjC.import("AppKit")`). It converts each frame from AppKit's bottom-left
 origin to the top-left origin that System Events uses.
 
-It picks the display where the grid has the largest pixels, sets the pixel
-size to the smaller of `width / cols` and `height / rows`, and centers the grid
-on that display. It sets each tile window's `size` and `position` through
-System Events, finding the window by `AXIdentifier`, and retries up to three
-times if the window isn't found or moves. It then raises all the tile windows.
+It picks the display that contains most of the front Rex window, which is the
+window you ran the script from. If that window isn't on any display, it picks
+the display where the grid has the largest pixels. It sets the pixel size to
+the smaller of `width / cols` and `height / rows`, and centers the grid on that
+display. The windows are placed before they're filled, so Rex lays out each
+tile's panes once, at their final size.
 
-Rex sometimes moves other windows during these steps. Before it starts, the
-script records the position and size of every Rex window, and at the end it
-puts back any that changed.
+Before it starts, the script records the title, position, and size of every
+Rex window. Rex sometimes moves other windows when new ones open, so the script
+puts back any window whose title is unique and whose frame changed.
 
-### 6. Hide the toolbar and pane gaps
+### 6. Fill the tiles
 
-The script changes two Rex settings. They apply to all of Rex, not just the
-picture.
+Each tile is filled by another Lua script, which:
+
+1. Attaches to the tile's session with `session.attach`.
+2. Calls `session.new_window` with the tile's layout, creating all its panes.
+3. Closes the session's shell tab with `session.close_window`, so the tile is
+   the only tab left and the window shows it.
+
+The script runs up to four of these at once in Python threads
+(`concurrent.futures.ThreadPoolExecutor`) and prints each tile as it finishes.
+Running them in parallel is about 25% faster than one at a time.
+
+After the server has created the panes, the Rex app still has to draw them,
+which takes about 40 ms per pane. The script waits for that by making one more
+Accessibility call, which System Events can't answer until Rex is free. Then it
+brings Rex to the front and raises the tile windows.
+
+### 7. Hide the toolbar and pane gaps
+
+The script changes two Rex settings before it fills the tiles. They apply to
+all of Rex, not just the picture.
 
 | Setting | Preference key | Client action | Value while a picture is up |
 | --- | --- | --- | --- |
 | Toolbar Behavior | `Workspace.toolbarBehavior` | `client.setting.interface.toolbar.auto_hide_toolbar` | `hidden` (removes the tab bar) |
 | Pane Style | `Workspace.paneDensity` | `client.setting.interface.panes.density` | `compact` (removes the gaps and rounded corners between panes) |
 
+Changing them before the panes exist saves Rex from laying out every pane a
+second time.
+
 The script reads your current values with
 `defaults read com.superlogical.rex KEY` and saves them in
-`~/.cache/rex-pixels/state.json`. It sets new values with
-`rex do ACTION value=VALUE`. It doesn't read settings through the client
+`rex-pixels-state.json`, next to the script (Git ignores it). It sets new
+values with `rex -C APP do ACTION value=VALUE`. It doesn't read settings through the client
 actions, because calling one without `value=` switches the setting to its next
 option.
 
-The state file also lists every tile window the script creates. Each window is
-added as soon as `session.new_window` returns it, so `--restore` can clean up a
-picture even if the script crashed partway through.
+### 8. Clean up
+
+The state file also lists each tile's session and name. Each one is added as
+soon as its window opens, so `--restore` can clean up a picture even if the
+script crashed partway through.
 
 The script installs handlers for `SIGTERM` and `SIGHUP` that act like Ctrl+C,
-then waits with `signal.pause()`. When it stops, it closes its own windows with
-`rex window close`. If no other picture is still up, it also restores the saved
-settings and deletes the state file. `--restore` does the same for every
-window in the file.
+then waits with `signal.pause()`. When it stops, it closes each tile window:
+it raises the window with `AXRaise` and runs `rex do client.window.close`,
+which closes the focused window. It can't press the window's close button,
+because a hidden toolbar removes it. Ending a session doesn't close its window
+(the window switches to another session), so the script closes the windows
+first and then ends the tile sessions with `rex kill`. If no other picture is
+still up, it also restores the saved settings and deletes the state file.
+`--restore` does the same for every picture in the file.
 
-If another picture is already up and the toolbar is hidden, the script restores
-the toolbar setting while it moves tiles, because it needs the tab buttons, and
-hides the toolbar again at the end.
+### 9. Survive a Rex restart
+
+The Rex server runs separately from the app, so if you quit Rex while a
+picture is up, the script and the tile sessions keep running. After you open
+Rex again, the server can list the old app's connection alongside the new one
+for a while. A client action that doesn't name an app then fails because the
+target is ambiguous. So the script names one with `rex -C`: it lists the
+clients with `rex client ls --json` and picks the app with the latest
+`connected_at`. If no app is connected, it waits up to 5 seconds for one.
+
+Cleanup keeps going when a step fails. It prints the first line of the error
+and moves on. Ending sessions only needs the server, so it works even with the
+app closed. Settings it couldn't restore stay in the state file, and the script
+tells you to run `./rex-pixels --restore` once Rex is open. Once cleanup has
+started, the script ignores Ctrl+C, `SIGTERM`, and `SIGHUP`, so a second
+interrupt can't stop it partway.
+
+With `--tabs`, or when the script can't use Accessibility, it creates the tiles
+as tabs in your session (`session.new_window` with `focus: false`), switches to
+the first one with `session.focus_window` when they're all done, and closes
+them with `rex window close`.
 
 ## Setup
 
 - **Accessibility:** open System Settings → Privacy & Security → Accessibility,
   turn on **Rex**, then restart Rex. Scripts in a Rex pane run as Rex, so Rex
-  needs the permission. Without it, the script leaves the tiles as tabs (the
-  same as `--tabs`). A picture of 8×8 or smaller still fits in one window.
-- **Client actions:** moving tabs and changing settings use Rex's client
+  needs the permission. Without it, the script makes the tiles tabs (the same as
+  `--tabs`).
+- **Client actions:** opening windows and changing settings use Rex's client
   actions, so the Rex app must be running.
 
 ## Limits
 
-- **Pixel shape:** a Rex window can't be narrower than 720 px, so tiles can
-  overlap slightly, and window edges and shadows show where tiles meet.
-- **Speed:** each tile takes several seconds to move and check. A 16×16 picture
-  (four windows) takes about 35 seconds.
-- **Failed moves:** Rex sometimes refuses a move with "isn't available here
-  right now". The script then leaves that tile as a tab and prints a message.
-- **Rex updates:** the tab-selection step depends on how Rex's tab bar appears
-  to Accessibility (a group named `Tabs` with one radio button per tab), so a
-  Rex update could break it. A `window_id` argument on
-  `client.tab.move_to_new_window` would remove the need for that step.
+- **Speed:** a 16×16 picture (256 panes, four windows) takes about 17 seconds.
+  About 11 seconds of that is the Rex app drawing the panes, which the script
+  can't speed up. The server takes about 18 ms to create each pane, whatever
+  the pane runs.
+- **Size:** each pane uses a pseudo-terminal, and macOS allows 511 of them in
+  total (`sysctl kern.tty.ptmx_max`), shared with every other terminal you have
+  open. A picture of much more than about 450 pixels fails with "no pty is
+  free".
+- **Seams:** window edges and shadows show where tiles meet.
+- **Sessions:** while a picture is up, each tile appears as a session in Rex's
+  session list.
