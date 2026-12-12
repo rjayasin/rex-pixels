@@ -4,6 +4,10 @@ Draws an image in the [Rex](https://www.superlogical.com/rex) terminal using
 panes as pixels. Each pane's background is set to one pixel's color, and the
 panes are arranged in a grid of windows on screen.
 
+![rex-pixels drawing the Mona Lisa in a grid of Rex windows](demo.webp)
+
+*Drawing a 16×24 picture with 384 panes, sped up 4×.*
+
 ```sh
 ./rex-pixels photo.jpg                    # 16 columns, rows from the aspect ratio
 ./rex-pixels photo.jpg --cols 24          # more detail (more windows)
