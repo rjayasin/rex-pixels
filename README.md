@@ -9,8 +9,9 @@ panes are arranged in a grid of windows on screen.
 *Drawing a 16×24 picture with 384 panes, sped up 4×.*
 
 ```sh
-./rex-pixels photo.jpg                    # 16 columns, rows from the aspect ratio
-./rex-pixels photo.jpg --cols 24          # more detail (more windows)
+./rex-pixels photo.jpg                    # the most detail your display, Rex, and macOS allow
+./rex-pixels photo.jpg --overlap          # more detail, but the windows overlap
+./rex-pixels photo.jpg --cols 16          # 16 columns, rows from the aspect ratio
 ./rex-pixels photo.jpg --cols 8           # one window
 ./rex-pixels photo.jpg --detach           # draw, exit, and leave the picture up
 ./rex-pixels --restore                    # close every picture, restore Rex's settings
@@ -27,12 +28,14 @@ the standard library and calls these command-line tools:
 - `sips`, to read and resize the image
 - `osascript`, to control Rex's windows through System Events
 - `defaults`, to read Rex's current settings
+- `sysctl` and `ps`, to read the limits on pseudo-terminals and panes
 
 ## Options
 
 | Option | What it does |
 | --- | --- |
-| `--cols N`, `--rows N` | Grid size. If you give one, the other is set from the image's aspect ratio. Defaults to 16 columns. |
+| `--cols N`, `--rows N` | Grid size. If you give one, the other is set from the image's aspect ratio. Defaults to the most detailed grid that fits, or to 16 columns with `--tabs`. |
+| `--overlap` | Overlap the tile windows so pixels can be smaller. Clicking a window then covers part of its neighbors. |
 | `--tabs` | Leave the tiles as tabs in one app window instead of giving each its own window. |
 | `--keep-settings` | Don't hide the toolbar or switch to compact panes. |
 | `--detach` | Exit once the picture is drawn and leave it up. Clear it later with `--restore`. |
@@ -41,10 +44,36 @@ the standard library and calls these command-line tools:
 
 ## How it works
 
-### 1. Shrink the image
+### 1. Find the most detail that fits
 
-The script reads the image size with `sips -g pixelWidth -g pixelHeight`, then
-resizes it to the grid size with `sips -s format bmp -z ROWS COLS` into a
+Without `--cols` or `--rows`, the script looks for the grid with the most
+pixels. It reads these limits each time it runs:
+
+| Limit | Where it comes from | Usual value |
+| --- | --- | --- |
+| Pseudo-terminals | `sysctl kern.tty.ptmx_max`, minus the `/dev/ttysNNN` devices in use | 511 |
+| Panes per window | `--max-panes` in the Rex server's command line | 64 |
+| Panes and sessions in total | `--max-blocks` and `--max-sessions`, minus what's open | 1024 and 64 |
+| Display area | `NSScreen.visibleFrame` | |
+| Smallest window | Measured: Rex won't go smaller | 480×481 px |
+
+Every pane uses a pseudo-terminal, even after its program exits. The script
+leaves 8 free for other programs. It tries grids from the most pixels down,
+skips those whose shape is more than 4% off the image's, and takes the first one
+that can be cut into tiles (step 3). On a 1512×949 display that gives 23×15 for
+a 3:2 photo, or 26×17 with `--overlap`.
+
+On a small display the smallest window size is the limit that matters. On a
+large one, or with `--overlap`, it's usually pseudo-terminals. When `--overlap`
+or more pseudo-terminals would allow a bigger grid, the script says so. This
+raises the limit until you restart your Mac:
+
+```sh
+sudo sysctl -w kern.tty.ptmx_max=999
+```
+
+The script then reads the image size with `sips -g pixelWidth -g pixelHeight`,
+and resizes it to the grid size with `sips -s format bmp -z ROWS COLS` into a
 temporary directory. Any format `sips` reads works, including HEIC, PNG, and
 JPEG.
 
@@ -86,14 +115,34 @@ Without it, each pixel has a border in the theme's background color.
 
 ### 3. Cut the image into tiles
 
-A Rex window (a tab) can have at most 64 panes, so the script cuts the image
-into tiles, one per window. It splits the columns into a number of near-equal
-runs and the rows likewise, so 20 columns in 3 runs become tiles of 7, 6, and 7
-columns. Each tile must have at most 64 panes, and its window must be at least
-Rex's minimum window size (see step 5), which rules out tiles that are too
-narrow or too short. Of the splits that work, the script uses the one with the
-fewest windows. A 16×16 image usually becomes four 8×8 tiles named `photo 1,1`
-to `photo 2,2`. With `--tabs`, the tiles are 8×8 or smaller.
+By default a Rex window (a tab) can have at most 64 panes, so the script cuts
+the image into tiles, one per window. It splits the columns into a number of
+near-equal runs and the rows likewise, so 20 columns in 3 runs become tiles of
+7, 6, and 7 columns. It also tries making every run but the last just long
+enough for a window. The tiles are named `photo 1,1`, `photo 1,2`, and so on.
+With `--tabs`, the tiles are 8×8 or smaller.
+
+The windows sit side by side, so you can click them and rearrange their panes
+without covering the rest of the picture. Every window must be at least Rex's
+smallest size, which keeps pixels at about 60 px or more. Only the last row and
+column can be smaller than a window. They're padded on the right and bottom with
+black filler panes, which lie outside the picture, often off the edge of the
+display.
+
+With `--overlap`, every tile can be padded, so pixels can be smaller. The next
+tiles sit on top of the filler. Every tile that has a neighbor gets at least one
+strip of filler, in the color of the pixels at the next window's rounded
+corners, which makes those corners look square.
+
+Filler has to come in pixel-sized steps. Rex has a minimum pane size (about
+167×120 px at 14 pt), and when a window's panes can't all have it, Rex spaces
+them evenly and ignores the layout's ratios. That makes an even grid of any
+size possible, but a filler strip 3 pixels wide has to be 3 panes. Each of
+those panes runs the full height or width of the strip, so it costs 3 panes, not
+3 per row.
+
+Of the splits that keep every window within the pane limit, the script picks
+the one with the shortest seams between windows and the least filler showing.
 
 Each tile's panes are described by one `layout` tree, the format the Rex
 server's `session.new_window` method takes. Each node in the tree is either a
@@ -148,40 +197,27 @@ through the JavaScript for Automation bridge to AppKit
 origin to the top-left origin that System Events uses.
 
 It picks the display that contains most of the front Rex window, which is the
-window you ran the script from. If that window isn't on any display, it picks
-the display where the grid has the largest pixels.
+window you ran the script from.
 
-Rex won't make a window smaller than 480×481 px with the toolbar hidden, or
-480×526 px with it showing. A tile window set smaller is widened or lengthened
-by Rex and overlaps its neighbors, so the script only uses tile splits where
-every window is at least that big.
-
-For an area, the largest pixel size that fits is the smaller of
-`width / cols` and `height / rows`. If some tile split gives windows of at
-least the minimum size at that pixel size, the picture fits the area. If not,
-the script uses the split that needs the smallest pixels and makes the pixels
-that big, so the picture is bigger than the area.
-
-The script considers the strips of the display to the left of, to the right
-of, above, and below your window, and the whole display. For each, it works
-out where the picture would go, and picks the one that:
+The most detailed picture always uses the whole display. With `--cols` or
+`--rows`, the script also considers the strips of the display to the left of,
+to the right of, above, and below your window, as long as the picture would be
+at least 60% as big there as on the whole display. It picks the place that:
 
 1. Leaves the least of the picture off the display.
 2. Then, doesn't cover your terminal.
 3. Then, has the largest pixels.
-4. Then, is the whole display, so a picture that covers your terminal anyway
-   is centered.
 
-So when the picture fits beside your terminal, it goes there and you can watch
-the tiles fill. A picture that's too tall for the display, such as a 16×24
-portrait, still goes beside your terminal if it's narrow enough, and runs off
-the bottom. When the picture runs off the display, the script says by how much
-and suggests a `--cols` value that fits. When it covers your terminal, the
-windows stay behind the terminal until the end.
+Beside your terminal, you can watch the tiles fill. When the picture covers
+your terminal, the windows stay behind it until the end.
 
-The script centers the grid in the chosen area, or starts it at the area's top
-left when it's bigger than the area. It computes each window's edges from the
-grid, rounding each edge once, so neighboring windows meet exactly. The windows
+The largest pixel size that fits an area is the smaller of `width / cols` and
+`height / rows`. If the windows would be too small at that size, the script
+makes the pixels just big enough, and the picture runs off the display. It
+warns you when that happens.
+
+The script centers the grid in the chosen area. It computes each window's edges from the
+grid, rounding each edge once, so neighboring tiles line up. The windows
 are placed before they're filled, so Rex lays out each tile's panes once, at
 their final size.
 
@@ -205,7 +241,8 @@ Running them in parallel is about 25% faster than one at a time.
 After the server has created the panes, the Rex app still has to draw them,
 which takes about 40 ms per pane. The script waits for that by making one more
 Accessibility call, which System Events can't answer until Rex is free. Then it
-brings Rex to the front and raises the tile windows.
+brings Rex to the front and raises the tile windows in order, so with
+`--overlap` each one covers its neighbors' filler.
 
 ### 7. Hide the toolbar and pane gaps
 
@@ -276,17 +313,16 @@ them with `rex window close`.
 
 ## Limits
 
-- **Speed:** a 16×16 picture (256 panes, four windows) takes about 17 seconds.
-  About 11 seconds of that is the Rex app drawing the panes, which the script
-  can't speed up. The server takes about 18 ms to create each pane, whatever
-  the pane runs.
-- **Size:** each pane uses a pseudo-terminal, and macOS allows 511 of them in
-  total (`sysctl kern.tty.ptmx_max`), shared with every other terminal you have
-  open. A picture of much more than about 450 pixels fails with "no pty is
-  free".
+- **Speed:** a 23×15 picture (350 panes, six windows) takes about 28 seconds.
+  Much of that is the Rex app drawing the panes, which the script can't speed
+  up. The server takes about 18 ms to create each pane, whatever the pane runs.
+- **Size:** pseudo-terminals are shared with every other terminal you have open.
+  A picture near the limit leaves few free, so opening many more terminals
+  fails. Use `--cols` for a smaller picture.
 - **Seams:** window edges and shadows show where tiles meet.
-- **Small pixels:** each tile window must be at least 480×481 px and hold at
-  most 64 panes, so pixels can't be smaller than about 60 px. A grid that would
-  need smaller pixels to fit runs off the edge of the display.
+- **More panes per window:** if you start the Rex server with a higher
+  `--max-panes`, the script uses bigger tiles with fewer seams. Restarting the
+  server ends everything running in it. A second server doesn't help, because
+  the Rex app doesn't connect to a host with a `unix://` address.
 - **Sessions:** while a picture is up, each tile appears as a session in Rex's
   session list.
